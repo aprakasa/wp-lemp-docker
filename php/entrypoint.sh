@@ -10,6 +10,9 @@ echo "Setting up PHP-FPM directories..."
 mkdir -p /var/run/php-fpm
 chown 100:101 /var/run/php-fpm
 mkdir -p /var/log/php
+# Shared with nginx and wp-cron, which both run as 100:101
+mkdir -p /var/cache/nginx/fastcgi
+chown 100:101 /var/cache/nginx /var/cache/nginx/fastcgi
 
 # Wait for MariaDB before WordPress setup
 echo "Waiting for MariaDB..."
@@ -64,39 +67,25 @@ if [ ! -f "${WORDPRESS_DIR}/wp-config.php" ]; then
     $WP_CLI config set RT_WP_NGINX_HELPER_CACHE_PATH '/var/cache/nginx/fastcgi' --type=constant
 
     $WP_CLI config shuffle-salts
-
-    # Multisite configuration
-    if [ "${WP_MULTISITE:-no}" != "no" ]; then
-        $WP_CLI config set MULTISITE true --raw
-        $WP_CLI config set WP_ALLOW_MULTISITE true --raw
-        if [ "${WP_MULTISITE}" = "subdomain" ]; then
-            $WP_CLI config set SUBDOMAIN_INSTALL true --raw
-        else
-            $WP_CLI config set SUBDOMAIN_INSTALL false --raw
-        fi
-        $WP_CLI config set DOMAIN_CURRENT_SITE "${DOMAIN:-localhost}"
-        $WP_CLI config set PATH_CURRENT_SITE '/'
-        $WP_CLI config set SITE_ID_CURRENT_SITE 1 --raw
-        $WP_CLI config set BLOG_ID_CURRENT_SITE 1 --raw
-    fi
-
-    # SSL admin force
-    if [ "${SSL:-0}" = "1" ]; then
-        $WP_CLI config set FORCE_SSL_ADMIN true --raw
-    fi
 fi
 
 # Install WordPress if not installed
 if ! $WP_CLI core is-installed 2>/dev/null; then
     echo "Installing WordPress..."
     if [ "${WP_MULTISITE:-no}" != "no" ]; then
+        # Also writes the multisite constants to wp-config.php. They must not be set
+        # earlier: WordPress refuses to load as multisite before its tables exist.
+        SUBDOMAINS_FLAG=""
+        if [ "${WP_MULTISITE}" = "subdomain" ]; then
+            SUBDOMAINS_FLAG="--subdomains"
+        fi
         $WP_CLI core multisite-install \
             --url="$([ "${SSL:-0}" = "1" ] && echo "https" || echo "http")://${DOMAIN:-localhost}" \
             --title="${WORDPRESS_SITE_TITLE:-WordPress}" \
             --admin_user="${WORDPRESS_ADMIN_USER:-admin}" \
             --admin_password="${WORDPRESS_ADMIN_PASSWORD}" \
             --admin_email="${WORDPRESS_ADMIN_EMAIL}" \
-            --subdomains=$([ "${WP_MULTISITE}" = "subdomain" ] && echo "true" || echo "false")
+            ${SUBDOMAINS_FLAG}
     else
         $WP_CLI core install \
             --url="$([ "${SSL:-0}" = "1" ] && echo "https" || echo "http")://${DOMAIN:-localhost}" \
@@ -105,35 +94,76 @@ if ! $WP_CLI core is-installed 2>/dev/null; then
             --admin_password="${WORDPRESS_ADMIN_PASSWORD}" \
             --admin_email="${WORDPRESS_ADMIN_EMAIL}"
     fi
+    # Only on first install, so a structure chosen later in wp-admin is kept
+    $WP_CLI rewrite structure '/%postname%/'
     echo "WordPress installed successfully."
 fi
+
+# Ask WordPress instead of WP_MULTISITE, which may be changed after the install
+IS_MULTISITE="no"
+ACTIVATE="--activate"
+if $WP_CLI core is-installed --network 2>/dev/null; then
+    IS_MULTISITE="yes"
+    ACTIVATE="--activate-network"
+elif [ "${WP_MULTISITE:-no}" != "no" ]; then
+    echo "WARNING: WP_MULTISITE=${WP_MULTISITE} ignored, WordPress is already installed as a single site"
+fi
+
+# Move the site to HTTPS when SSL is enabled after the first install
+if [ "${SSL:-0}" = "1" ]; then
+    $WP_CLI config set FORCE_SSL_ADMIN true --raw
+    if [ "${IS_MULTISITE}" = "yes" ]; then
+        SITE_URLS="$($WP_CLI site list --field=url)"
+    else
+        SITE_URLS="$($WP_CLI option get home)"
+    fi
+    for site_url in ${SITE_URLS}; do
+        for option in home siteurl; do
+            current="$($WP_CLI option get "${option}" --url="${site_url}")"
+            case "${current}" in
+                "http://${DOMAIN}"|"http://${DOMAIN}/"*|"http://"*".${DOMAIN}"|"http://"*".${DOMAIN}/"*)
+                    $WP_CLI option update "${option}" "https://${current#http://}" --url="${site_url}"
+                    ;;
+            esac
+        done
+    done
+fi
+
+# Install nginx-helper and make it purge by deleting cache files. The settings are
+# applied once, so later changes in wp-admin are kept.
+setup_nginx_helper() {
+    $WP_CLI plugin install nginx-helper "${ACTIVATE}" || return 0
+    $WP_CLI eval '
+        if ( ! get_site_option( "wp_lemp_docker_purge_configured" ) ) {
+            $options = (array) get_site_option( "rt_wp_nginx_helper_options", array() );
+            $options["enable_purge"] = 1;
+            $options["cache_method"] = "enable_fastcgi";
+            $options["purge_method"] = "unlink_files";
+            update_site_option( "rt_wp_nginx_helper_options", $options );
+            update_site_option( "wp_lemp_docker_purge_configured", 1 );
+        }' || echo "WARNING: could not configure nginx-helper, cached pages will not be purged"
+}
 
 # Setup cache mode
 echo "Setting up cache mode: ${CACHE_MODE:-fastcgi-cache}"
 
 case "${CACHE_MODE:-fastcgi-cache}" in
-    fastcgi-cache)
-        $WP_CLI plugin install nginx-helper --activate 2>/dev/null || true
-        $WP_CLI eval 'get_role("administrator")->add_cap("Nginx Helper | Config"); get_role("administrator")->add_cap("Nginx Helper | Purge cache");' 2>/dev/null || true
-        $WP_CLI option update rt_wp_nginx_helper_options 'a:7:{s:12:"enable_purge";s:1:"1";s:12:"purge_method";s:13:"unlink_files";s:16:"purge_homepage";s:1:"1";s:16:"purge_archives";s:1:"1";s:14:"purge_single";s:1:"1";s:10:"log_level";s:4:"INFO";s:15:"cache_directory";s:27:"/var/cache/nginx/fastcgi";}' --format=serialize 2>/dev/null || true
+    fastcgi-cache|redis-cache)
+        setup_nginx_helper
         ;;
     wp-rocket)
-        $WP_CLI plugin install wp-rocket --activate 2>/dev/null || true
+        $WP_CLI plugin install wp-rocket "${ACTIVATE}" 2>/dev/null || true
         ;;
     cache-enabler)
-        $WP_CLI plugin install cache-enabler --activate 2>/dev/null || true
+        $WP_CLI plugin install cache-enabler "${ACTIVATE}" 2>/dev/null || true
         ;;
     wp-super-cache)
-        $WP_CLI plugin install wp-super-cache --activate 2>/dev/null || true
-        ;;
-    redis-cache)
-        $WP_CLI plugin install nginx-helper --activate 2>/dev/null || true
-        $WP_CLI eval 'get_role("administrator")->add_cap("Nginx Helper | Config"); get_role("administrator")->add_cap("Nginx Helper | Purge cache");' 2>/dev/null || true
+        $WP_CLI plugin install wp-super-cache "${ACTIVATE}" 2>/dev/null || true
         ;;
 esac
 
 # Install and enable Redis object cache
-$WP_CLI plugin install redis-cache --activate 2>/dev/null || true
+$WP_CLI plugin install redis-cache "${ACTIVATE}" 2>/dev/null || true
 if [ -S "/var/run/redis/redis.sock" ] || [ -n "${REDIS_HOST:-}" ]; then
     max_tries=15
     counter=0
@@ -143,9 +173,6 @@ if [ -S "/var/run/redis/redis.sock" ] || [ -n "${REDIS_HOST:-}" ]; then
         sleep 2
     done
 fi
-
-# Set permalink structure
-$WP_CLI rewrite structure '/%postname%/' 2>/dev/null || true
 
 # Set file permissions
 echo "Setting file permissions..."
