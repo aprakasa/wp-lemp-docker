@@ -16,8 +16,8 @@ High-performance WordPress Docker stack using nginx, PHP-FPM, MariaDB, and Redis
 - **FastCGI Cache** — Nginx page caching with nginx-helper (default) or WP-Rocket, Cache Enabler, WP Super Cache
 - **Redis object cache** — Via Unix socket for minimal latency
 - **OPcache + JIT** — Pre-tuned for production WordPress
-- **WP-Cron sidecar** — Cron disabled in WordPress, handled by dedicated Alpine container
-- **SSL** — acme.sh + Let's Encrypt with HTTP-01 webroot validation
+- **WP-Cron sidecar** — Cron disabled in WordPress, due events run every minute in a dedicated container
+- **SSL** — Automatic certificates and renewal with acme.sh + Let's Encrypt (HTTP-01, or DNS-01 for wildcards)
 - **Multisite** — Subdirectory and subdomain modes
 - **PHP 8.3 / 8.4 / 8.5** — Switchable via `.env`
 
@@ -33,7 +33,7 @@ flowchart TB
 
     subgraph Application
         PHP["php-fpm\nWordPress · OPcache · Imagick · GD"]
-        Cron["wp-cron\nAlpine crond sidecar"]
+        Cron["wp-cron\nWP-CLI loop"]
     end
 
     subgraph Data
@@ -45,10 +45,11 @@ flowchart TB
     Nginx <-->|"Unix socket"| PHP
     PHP -->|"Docker network"| MariaDB
     PHP <-->|"Unix socket"| Redis
-    Cron -->|"WP-CLI"| PHP
+    Cron -->|"Docker network"| MariaDB
+    Cron <-->|"Unix socket"| Redis
 ```
 
-All inter-service communication uses Unix sockets through shared Docker volumes for maximum performance. No server-side builds — all images are pulled pre-built from GHCR.
+nginx, PHP-FPM and Redis communicate over Unix sockets in shared Docker volumes. MariaDB is reached over an internal Docker network. No server-side builds — all images are pulled pre-built from GHCR.
 
 ## Quick Start
 
@@ -68,21 +69,27 @@ All inter-service communication uses Unix sockets through shared Docker volumes 
 
 ## SSL Setup
 
-1. Run initial setup without SSL to verify everything works
+1. Start the stack without SSL and check that the site works. The domain must point to this server and port 80 must be reachable.
 
-2. Obtain SSL certificate:
-   ```bash
-   docker exec nginx /etc/nginx/scripts/obtain-ssl.sh
-   ```
-
-3. Enable SSL in `.env`:
+2. Enable SSL in `.env`:
    ```
    SSL=1
+   SSL_EMAIL=you@your-domain.com
    ```
 
-4. Restart:
+3. Apply the change (`docker compose restart` does not re-read `.env`):
    ```bash
-   docker compose restart
+   docker compose up -d
+   ```
+
+The certificate is requested automatically, and nginx switches to HTTPS as soon as it is available. The WordPress URLs are changed to `https://`. Renewals are automatic too. Follow the progress with `docker logs -f acme-sh`.
+
+By default the certificate covers only `DOMAIN`:
+
+- **www** — create a DNS record for `www`, then set `SSL_WWW=1`.
+- **Subdomain multisite** — needs a wildcard certificate, which requires DNS validation. Set `SSL_DNS_API` to the name of your provider in the [acme.sh DNS API list](https://github.com/acmesh-official/acme.sh/wiki/dnsapi) and put its credentials in `acme-sh/dns.env`. For Cloudflare, use `SSL_DNS_API=dns_cf` and:
+   ```
+   CF_Token=your-api-token
    ```
 
 ## Cache Modes
@@ -94,6 +101,8 @@ Set `CACHE_MODE` in `.env`:
 - `wp-super-cache` — WP Super Cache plugin
 - `redis-cache` — FastCGI page cache + Redis object cache
 
+WP-Rocket is a paid plugin and must be installed manually.
+
 Redis object cache is always active (via redis-cache plugin) regardless of cache mode.
 
 ## Multisite
@@ -101,7 +110,9 @@ Redis object cache is always active (via redis-cache plugin) regardless of cache
 Set `WP_MULTISITE` in `.env`:
 - `no` (default) — Single site
 - `subdirectory` — Multisite with subdirectories
-- `subdomain` — Multisite with subdomains
+- `subdomain` — Multisite with subdomains (needs a wildcard DNS record, and a wildcard certificate for SSL)
+
+Choose the mode before the first start. It is only applied when WordPress is installed.
 
 ## PHP Versions
 
@@ -113,8 +124,8 @@ Set `PHP_VERSION` in `.env`:
 ## Requirements
 
 - Docker Engine 20.10+
-- Docker Compose V2
-- 1GB RAM minimum (2GB recommended)
+- Docker Compose 2.24+
+- 2GB RAM minimum (4GB recommended)
 
 ## License
 
