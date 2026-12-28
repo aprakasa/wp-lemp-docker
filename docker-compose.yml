@@ -189,9 +189,14 @@ services:
     image: ghcr.io/aprakasa/php-fpm:${PHP_VERSION:-8.5}
     container_name: wp-cron
     restart: unless-stopped
+    init: true
+    # Same user as PHP-FPM, so files written by cron events stay writable for it
+    user: "100:101"
     volumes:
       - ./wordpress:/var/www/html
       - redis_socket:/var/run/redis
+      - nginx_cache:/var/cache/nginx
+      - ./php/cron.sh:/cron.sh:ro
       - ./php/opcache.ini:/usr/local/etc/php/conf.d/opcache.ini:ro
       - ./php/custom.ini:/usr/local/etc/php/conf.d/custom.ini:ro
     depends_on:
@@ -199,14 +204,12 @@ services:
         condition: service_healthy
       mariadb:
         condition: service_healthy
+    # frontend gives internet access (update checks, webhooks, mail)
     networks:
+      - frontend
       - backend
     environment:
-      - DOMAIN=${DOMAIN}
-      - MARIADB_HOST=${MARIADB_HOST}
-      - MARIADB_DATABASE=${MARIADB_DATABASE}
-      - MARIADB_USER=${MARIADB_USER}
-      - MARIADB_PASSWORD=${MARIADB_PASSWORD}
+      - WP_CLI_CACHE_DIR=/tmp/wp-cli-cache
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -215,10 +218,10 @@ services:
       resources:
         limits:
           memory: 256M
-    entrypoint: []
-    command: >
-      sh -c "echo '*/1 * * * * cd /var/www/html && wp cron event run --all --allow-root >> /var/log/wp-cron.log 2>&1' > /etc/crontabs/root
-      && crond -f -l 2"
+    # The image's built-in check looks for the PHP-FPM socket, which is not used here
+    healthcheck:
+      disable: true
+    entrypoint: ["/cron.sh"]
 
   acme-sh:
     image: neilpang/acme.sh
