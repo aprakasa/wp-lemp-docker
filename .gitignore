@@ -20,3 +20,6 @@ Desktop.ini
 
 # Docker overrides
 docker-compose.override.yml
+
+# DNS API credentials for wildcard certificates
+acme-sh/dns.env
