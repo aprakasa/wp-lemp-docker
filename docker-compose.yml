@@ -227,8 +227,9 @@ services:
     image: neilpang/acme.sh
     container_name: acme-sh
     restart: unless-stopped
+    init: true
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - acme_data:/acme.sh
       - ssl_certs:/etc/letsencrypt
       - certbot_webroot:/webroot
       - ./acme-sh/entrypoint.sh:/entrypoint.sh:ro
@@ -242,6 +243,13 @@ services:
       - SSL=${SSL:-0}
       - SSL_EMAIL=${SSL_EMAIL:-admin@${DOMAIN}}
       - SSL_STAGING=${SSL_STAGING:-0}
+      - SSL_WWW=${SSL_WWW:-0}
+      - SSL_DNS_API=${SSL_DNS_API:-}
+      - WP_MULTISITE=${WP_MULTISITE:-no}
+    # Credentials for SSL_DNS_API
+    env_file:
+      - path: ./acme-sh/dns.env
+        required: false
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -264,6 +272,7 @@ volumes:
   nginx_cache:
   nginx_logs:
   ssl_certs:
+  acme_data:
   certbot_webroot:
 
 networks:
